@@ -46,6 +46,27 @@ def nsys_profile(args: list[str], name: str) -> bytes:
         cwd="/root/repo",
         check=True,
     )
+    # Print text summaries (NVTX ranges, GPU kernels, CUDA API calls) to the terminal.
+    # check=False so a stats failure never loses the report file we return below.
+    def show_stats(report, keep=None, top=25):
+        # One report at a time; trim rows so the thousands of unique aten:: rows don't flood the output
+        r = subprocess.run(
+            ["nsys", "stats", "--report", report, "--force-export=true", out + ".nsys-rep"],
+            cwd="/root/repo", capture_output=True, text=True, check=False,
+        )
+        lines = r.stdout.splitlines()
+        sep = next((i for i, l in enumerate(lines) if l.strip().startswith("--------")), None)
+        print(f"\n===== {report} (exit {r.returncode}) =====")
+        if sep is None:
+            print(r.stdout[-2000:], r.stderr[-2000:])
+            return
+        rows = lines[sep + 1:]
+        rows = [l for l in rows if keep(l)] if keep else rows[:top]
+        print("\n".join(lines[sep - 1:sep + 1] + rows))
+
+    show_stats("nvtx_sum", keep=lambda l: any(k in l for k in (":forward", ":transformer block", ":attention", ":feed-forward", "Module.__call__")))
+    show_stats("cuda_gpu_kern_sum")
+    show_stats("cuda_api_sum", top=12)
     # The container disappears after the run, so send the report file back as bytes
     return Path(out + ".nsys-rep").read_bytes()
 
