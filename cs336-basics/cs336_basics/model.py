@@ -12,7 +12,7 @@ import torch.nn as nn
 from einops import einsum, rearrange
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
-import torch.cuda.nvtx as nvtx
+import nvtx
 
 from cs336_basics.nn_utils import softmax
 
@@ -230,7 +230,7 @@ class BasicsTransformerLM(nn.Module):
         n_params = sum(p.numel() for p in self.parameters())
         return n_params
 
-    @nvtx.range("forward")
+    @nvtx.annotate("forward", color="red")
     def forward(self, x: Int[Tensor, " ... sequence_length"]) -> Float[Tensor, " ... sequence_length vocab_size"]:
         """
         Args:
@@ -252,13 +252,13 @@ class BasicsTransformerLM(nn.Module):
 
         for layer in self.layers:
             # (batch size, sequence_length, d_model)
-            with nvtx.range("transformer block"):
+            with nvtx.annotate("transformer block", color="green"):
                 x = layer(x)
         # (batch size, sequence_length, d_model)
-        with nvtx.range("forward normalization"):
+        with nvtx.annotate("forward normalization", color="yellow"):
             x = self.ln_final(x)
         # (batch size, sequence_length, vocab_size)
-        with nvtx.range("forward logits"):
+        with nvtx.annotate("forward logits", color="magenta"):
             logits = self.lm_head(x)
         return logits
 
