@@ -252,7 +252,7 @@ class BasicsTransformerLM(nn.Module):
 
         for layer in self.layers:
             # (batch size, sequence_length, d_model)
-            with nvtx.range("multipliying weights"):
+            with nvtx.range("transformer block"):
                 x = layer(x)
         # (batch size, sequence_length, d_model)
         with nvtx.range("forward normalization"):
