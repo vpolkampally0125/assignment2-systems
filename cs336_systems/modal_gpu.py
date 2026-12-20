@@ -12,6 +12,7 @@ image = (
     .run_commands(
         "git clone https://github.com/vpolkampally0125/assignment2-systems /root/repo",
         "cd /root/repo && uv sync",
+        force_build=True,  # re-clone on every run so pushed code is picked up; apt/base layers stay cached
     )
     .add_local_file(Path(__file__).parent / "benchmarking_script.py", "/root/repo/cs336_systems/benchmarking_script.py")
 )
@@ -20,6 +21,23 @@ image = (
 @app.function(image=image, gpu="H100", timeout=3600)
 def run(args: list[str]):
     subprocess.run(["uv", "run", "python", "cs336_systems/benchmarking_script.py", *args], cwd="/root/repo", check=True)
+
+
+@app.function(image=image, gpu="H100", timeout=3600)
+def run_attention():
+    subprocess.run(["uv", "run", "python", "cs336_systems/attention_benchmarking.py"], cwd="/root/repo", check=True)
+
+
+@app.function(image=image, gpu="H100", timeout=3600)
+def memory_snapshot(args: list[str], name: str) -> bytes:
+    out = f"/root/{name}.pickle"
+    subprocess.run(
+        ["uv", "run", "python", "cs336_systems/benchmarking_script.py", *args, "--snapshot", out],
+        cwd="/root/repo",
+        check=True,
+    )
+    # The container disappears after the run, so send the file back as bytes
+    return Path(out).read_bytes()
 
 
 @app.function(image=image, gpu="H100")
@@ -64,7 +82,8 @@ def nsys_profile(args: list[str], name: str) -> bytes:
         rows = [l for l in rows if keep(l)] if keep else rows[:top]
         print("\n".join(lines[sep - 1:sep + 1] + rows))
 
-    show_stats("nvtx_sum", keep=lambda l: any(k in l for k in (":forward", ":transformer block", ":attention", ":feed-forward", "Module.__call__")))
+    show_stats("nvtx_sum", keep=lambda l: any(k in l for k in (":forward", ":transformer block", ":attention", ":feed-forward", ":backward", ":optimizer.step()", ":attn ", "Module.__call__")))
+    show_stats("nvtx_gpu_proj_sum", keep=lambda l: any(k in l for k in (":attn ", ":forward", ":transformer block", ":attention", ":feed-forward")))
     show_stats("cuda_gpu_kern_sum")
     show_stats("cuda_api_sum", top=12)
     # The container disappears after the run, so send the report file back as bytes
@@ -72,10 +91,10 @@ def nsys_profile(args: list[str], name: str) -> bytes:
 
 
 @app.local_entrypoint()
-def main(size: str = "all", mode: str = "all", w: int = 5, n: int = 10, context_length: int = 512):
+def main(size: str = "all", mode: str = "all", w: int = 5, n: int = 10, context_length: int = 512, precision: str = "fp32"):
     run.remote([
         "--size", size, "--mode", mode, "--w", str(w), "--n", str(n),
-        "--context_length", str(context_length),
+        "--context_length", str(context_length), "--precision", precision,
     ])
 
 
@@ -85,13 +104,31 @@ def check():
 
 
 @app.local_entrypoint()
-def profile(size: str = "small", mode: str = "forward", w: int = 5, n: int = 10, context_length: int = 512):
+def profile(size: str = "small", mode: str = "forward", w: int = 5, n: int = 10, context_length: int = 512, precision: str = "fp32"):
     # Profile ONE config (not "all"), so the report only contains that run
-    name = f"{size}_{mode}_ctx{context_length}"
+    name = f"{size}_{mode}_ctx{context_length}_{precision}"
     data = nsys_profile.remote(
-        ["--size", size, "--mode", mode, "--w", str(w), "--n", str(n), "--context_length", str(context_length)],
+        ["--size", size, "--mode", mode, "--w", str(w), "--n", str(n), "--context_length", str(context_length), "--precision", precision],
         name,
     )
     path = Path(f"{name}.nsys-rep")
     path.write_bytes(data)
     print(f"Saved {path} ({len(data) / 1e6:.1f} MB). Open it in the Nsight Systems desktop app.")
+
+
+@app.local_entrypoint()
+def memory(size: str = "small", mode: str = "forward", w: int = 3, n: int = 2, context_length: int = 512, precision: str = "fp32"):
+    # n >= 2 is needed for the std in the timing line; the snapshot is one extra step after the timed ones
+    name = f"mem_{size}_{mode}_ctx{context_length}_{precision}"
+    data = memory_snapshot.remote(
+        ["--size", size, "--mode", mode, "--w", str(w), "--n", str(n), "--context_length", str(context_length), "--precision", precision],
+        name,
+    )
+    path = Path(f"{name}.pickle")
+    path.write_bytes(data)
+    print(f"Saved {path} ({len(data) / 1e6:.1f} MB). Load it at https://pytorch.org/memory_viz")
+
+
+@app.local_entrypoint()
+def attention():
+    run_attention.remote()

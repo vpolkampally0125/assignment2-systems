@@ -1,12 +1,40 @@
 import argparse
+import contextlib
 import gc
 import statistics
 import timeit
 
+import nvtx
 import torch
 import torch.nn.functional as F
 
+import math
+
+import cs336_basics.model
 from cs336_basics.model import BasicsTransformerLM
+from cs336_basics.nn_utils import softmax
+from einops import einsum
+
+
+def annotated_scaled_dot_product_attention(Q, K, V, mask=None):
+    """Same math as cs336_basics.model.scaled_dot_product_attention, with NVTX ranges.
+
+    The names start with "attn " so they don't collide with aten::softmax etc. in nsys filters.
+    """
+    d_k = K.shape[-1]
+    with nvtx.annotate("attn scores", color="cyan"):
+        attention_scores = einsum(Q, K, "... query d_k, ... key d_k -> ... query key") / math.sqrt(d_k)
+    # The mask is deliberately outside all three ranges.
+    if mask is not None:
+        attention_scores = torch.where(mask, attention_scores, float("-inf"))
+    with nvtx.annotate("attn softmax", color="yellow"):
+        attention_weights = softmax(attention_scores, dim=-1)
+    with nvtx.annotate("attn values matmul", color="green"):
+        return einsum(attention_weights, V, "... query key, ... key d_v ->  ... query d_v")
+
+
+# CausalMultiHeadSelfAttention looks this name up in the module at call time, so the swap takes effect.
+cs336_basics.model.scaled_dot_product_attention = annotated_scaled_dot_product_attention
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -32,28 +60,43 @@ def benchmark(
     mode="forward_backward",  # "forward", "forward_backward", or "full" (adds optimizer step)
     w=5,   # warm-up steps
     n=10,  # timed steps
+    precision="fp32",  # "fp32" (no autocast), "bf16" or "fp16" (torch.autocast on CUDA)
+    snapshot_path=None,  # if set (CUDA only), dump a memory snapshot of one extra step to this path
 ):
     lm = BasicsTransformerLM(vocab_size, context_length, d_model, num_layers, num_heads, d_ff).to(device)
     optimizer = torch.optim.AdamW(lm.parameters(), lr=1e-4)
     x = torch.randint(0, vocab_size, (batch_size, context_length), device=device)
     y = torch.randint(0, vocab_size, (batch_size, context_length), device=device)
 
+    # Autocast covers forward and loss only; backward and the optimizer run outside it.
+    # Parameters stay FP32 either way; autocast only casts op inputs.
+    def autocast():
+        if precision == "fp32" or device != "cuda":
+            return contextlib.nullcontext()
+        return torch.autocast(device_type="cuda", dtype={"bf16": torch.bfloat16, "fp16": torch.float16}[precision])
+
     def step():
         if mode == "forward":
-            with torch.no_grad():
+            with torch.no_grad(), autocast():
                 lm(x)
         else:
             optimizer.zero_grad(set_to_none=True)
-            logits = lm(x)
-            loss = F.cross_entropy(logits.view(-1, vocab_size), y.view(-1))
-            loss.backward()
+            with autocast():
+                logits = lm(x)
+                loss = F.cross_entropy(logits.view(-1, vocab_size), y.view(-1))
+            with nvtx.annotate("backward", color="orange"):
+                loss.backward()
             if mode == "full":
-                optimizer.step()
+                with nvtx.annotate("optimizer.step()", color="purple"):
+                    optimizer.step()
         if device == "cuda":
             torch.cuda.synchronize()
 
     for _ in range(w):
         step()
+
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()  # so the peak covers the timed steps only
 
     times = []
     for _ in range(n):
@@ -61,7 +104,16 @@ def benchmark(
         step()
         times.append(timeit.default_timer() - start)
 
-    return statistics.mean(times), statistics.stdev(times)
+    peak_gib = torch.cuda.max_memory_allocated() / 2**30 if device == "cuda" else None
+
+    # One extra step, outside the timed loop, so recording and dumping never affect the timings.
+    if snapshot_path and device == "cuda":
+        torch.cuda.memory._record_memory_history(max_entries=1000000)
+        step()
+        torch.cuda.memory._dump_snapshot(snapshot_path)
+        torch.cuda.memory._record_memory_history(enabled=None)
+
+    return statistics.mean(times), statistics.stdev(times), peak_gib
 
 
 parser = argparse.ArgumentParser()
@@ -71,25 +123,32 @@ parser.add_argument("--w", type=int, default=5, help="warm-up steps")
 parser.add_argument("--n", type=int, default=10, help="timed steps")
 parser.add_argument("--context_length", type=int, default=512)
 parser.add_argument("--batch_size", type=int, default=4)
+parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32", help="bf16/fp16 use torch.autocast")
+parser.add_argument("--snapshot", default=None, help="path for a memory snapshot pickle (needs a single --size and --mode)")
 args = parser.parse_args()
+if args.snapshot and (args.size == "all" or args.mode == "all"):
+    parser.error("--snapshot needs a single --size and a single --mode")
 
 sizes = list(SIZES) if args.size == "all" else [args.size]
 modes = MODES if args.mode == "all" else [args.mode]
 
 print(f"device={device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
-print(f"w={args.w} n={args.n} context_length={args.context_length} batch_size={args.batch_size}")
+print(f"w={args.w} n={args.n} context_length={args.context_length} batch_size={args.batch_size} precision={args.precision}")
 for name in sizes:
     for mode in modes:
         try:
-            mean, std = benchmark(
+            mean, std, peak_gib = benchmark(
                 **SIZES[name],
                 context_length=args.context_length,
                 batch_size=args.batch_size,
                 mode=mode,
                 w=args.w,
                 n=args.n,
+                precision=args.precision,
+                snapshot_path=args.snapshot,
             )
-            print(f"{name:6s} {mode:17s} mean={mean * 1000:9.2f} ms  std={std * 1000:7.2f} ms", flush=True)
+            peak = f"  peak_mem={peak_gib:6.2f} GiB" if peak_gib is not None else ""
+            print(f"{name:6s} {mode:17s} mean={mean * 1000:9.2f} ms  std={std * 1000:7.2f} ms{peak}", flush=True)
         except torch.cuda.OutOfMemoryError:
             print(f"{name:6s} {mode:17s} OOM", flush=True)
         gc.collect()
