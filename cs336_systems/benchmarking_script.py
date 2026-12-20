@@ -2,7 +2,27 @@ import argparse
 import contextlib
 import gc
 import statistics
+import sys
 import timeit
+import types
+
+# With --compile, replace nvtx with no-ops BEFORE importing the model: the annotations in model.py
+# are third-party context managers that torch.compile can't trace (they split the model into
+# several graphs), so they would make the compiled numbers unrepresentative.
+COMPILE = "--compile" in sys.argv
+if COMPILE:
+
+    class _NoopRange:
+        def __call__(self, fn):  # used as a decorator
+            return fn
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    sys.modules["nvtx"] = types.SimpleNamespace(annotate=lambda *a, **k: _NoopRange())
 
 import nvtx
 import torch
@@ -34,7 +54,8 @@ def annotated_scaled_dot_product_attention(Q, K, V, mask=None):
 
 
 # CausalMultiHeadSelfAttention looks this name up in the module at call time, so the swap takes effect.
-cs336_basics.model.scaled_dot_product_attention = annotated_scaled_dot_product_attention
+if not COMPILE:
+    cs336_basics.model.scaled_dot_product_attention = annotated_scaled_dot_product_attention
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -62,9 +83,14 @@ def benchmark(
     n=10,  # timed steps
     precision="fp32",  # "fp32" (no autocast), "bf16" or "fp16" (torch.autocast on CUDA)
     snapshot_path=None,  # if set (CUDA only), dump a memory snapshot of one extra step to this path
+    compile_model=False,  # wrap the whole model in torch.compile
+    compile_optimizer=False,  # also compile optimizer.step() (by default it stays eager)
 ):
     lm = BasicsTransformerLM(vocab_size, context_length, d_model, num_layers, num_heads, d_ff).to(device)
+    if compile_model:
+        lm = torch.compile(lm)  # compiles on the first call, so the warm-up steps must absorb it
     optimizer = torch.optim.AdamW(lm.parameters(), lr=1e-4)
+    optimizer_step = torch.compile(optimizer.step) if compile_optimizer else optimizer.step
     x = torch.randint(0, vocab_size, (batch_size, context_length), device=device)
     y = torch.randint(0, vocab_size, (batch_size, context_length), device=device)
 
@@ -88,7 +114,7 @@ def benchmark(
                 loss.backward()
             if mode == "full":
                 with nvtx.annotate("optimizer.step()", color="purple"):
-                    optimizer.step()
+                    optimizer_step()
         if device == "cuda":
             torch.cuda.synchronize()
 
@@ -124,6 +150,8 @@ parser.add_argument("--n", type=int, default=10, help="timed steps")
 parser.add_argument("--context_length", type=int, default=512)
 parser.add_argument("--batch_size", type=int, default=4)
 parser.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32", help="bf16/fp16 use torch.autocast")
+parser.add_argument("--compile", action="store_true", help="torch.compile the whole model (disables NVTX ranges)")
+parser.add_argument("--compile_optimizer", action="store_true", help="also torch.compile optimizer.step()")
 parser.add_argument("--snapshot", default=None, help="path for a memory snapshot pickle (needs a single --size and --mode)")
 args = parser.parse_args()
 if args.snapshot and (args.size == "all" or args.mode == "all"):
@@ -133,7 +161,7 @@ sizes = list(SIZES) if args.size == "all" else [args.size]
 modes = MODES if args.mode == "all" else [args.mode]
 
 print(f"device={device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
-print(f"w={args.w} n={args.n} context_length={args.context_length} batch_size={args.batch_size} precision={args.precision}")
+print(f"w={args.w} n={args.n} context_length={args.context_length} batch_size={args.batch_size} precision={args.precision} compile={args.compile}")
 for name in sizes:
     for mode in modes:
         try:
@@ -146,6 +174,8 @@ for name in sizes:
                 n=args.n,
                 precision=args.precision,
                 snapshot_path=args.snapshot,
+                compile_model=args.compile,
+                compile_optimizer=args.compile_optimizer,
             )
             peak = f"  peak_mem={peak_gib:6.2f} GiB" if peak_gib is not None else ""
             print(f"{name:6s} {mode:17s} mean={mean * 1000:9.2f} ms  std={std * 1000:7.2f} ms{peak}", flush=True)

@@ -1,13 +1,18 @@
+import gc
+import math
+import statistics
+import timeit
+
 import torch
 from einops import einsum
-import math
-from cs336_basics.nn_utils import softmax
-import timeit
-import statistics
 
-Q = torch.randn(8, 256, 16, device="cuda", dtype=torch.float32, requires_grad=True)
-K = torch.randn(8, 256, 16, device="cuda", dtype=torch.float32, requires_grad=True)
-V = torch.randn(8, 256, 16, device="cuda", dtype=torch.float32, requires_grad=True)
+from cs336_basics.nn_utils import softmax
+
+BATCH = 8
+HEAD_DIMS = [16, 32, 64, 128]
+SEQ_LENS = [256, 1024, 4096, 8192, 16384]
+WARMUP = 10
+ITERS = 100
 
 
 def scaled_dot_product_attention(Q, K, V, mask=None):
@@ -20,30 +25,91 @@ def scaled_dot_product_attention(Q, K, V, mask=None):
     return einsum(attention_weights, V, "... query key, ... key d_v ->  ... query d_v")
 
 
-# Create the compiled version once; the first call to it triggers compilation.
-compiled_attention = torch.compile(scaled_dot_product_attention)
+class Progress:
+    """Tracks how far one iteration got, so an OOM still reports what was measured before it."""
 
-for _ in range(10):
-    scaled_dot_product_attention(Q, K, V)  # Warmup
-torch.cuda.synchronize()
+    def __init__(self):
+        self.stage = "setup"
+        self.mib_before_backward = None
 
-times = []
-for _ in range(100):
+
+def one_iteration(fn, Q, K, V, grad_out, progress):
+    """One forward and one backward. Returns (forward_s, backward_s, mib_before_backward)."""
+    # Drop gradients from the previous iteration so they neither pile up (extra add kernels,
+    # different memory) nor count toward the memory reading below.
+    Q.grad = K.grad = V.grad = None
+    torch.cuda.synchronize()
+    # Baseline already held (inputs, library workspaces, ...), so we can report only what forward adds.
+    baseline_mib = torch.cuda.memory_allocated() / 2**20
+
+    progress.stage = "forward"
     start = timeit.default_timer()
-    scaled_dot_product_attention(Q, K, V)
+    out = fn(Q, K, V)
     torch.cuda.synchronize()  # Wait for the GPU to finish before measuring time
-    times.append(timeit.default_timer() - start)
+    forward_s = timeit.default_timer() - start
 
-for _ in range(10):
-    compiled_attention(Q, K, V)  # Warmup: the first call compiles, so it must not be timed
-torch.cuda.synchronize()
+    # Memory added by forward, still held before backward: saved activations + output.
+    progress.mib_before_backward = torch.cuda.memory_allocated() / 2**20 - baseline_mib
 
-compiled_times = []
-for _ in range(100):
+    progress.stage = "backward"
     start = timeit.default_timer()
-    compiled_attention(Q, K, V)
-    torch.cuda.synchronize()  # Wait for the GPU to finish before measuring time
-    compiled_times.append(timeit.default_timer() - start)
+    out.backward(grad_out)
+    torch.cuda.synchronize()
+    backward_s = timeit.default_timer() - start
+    return forward_s, backward_s, progress.mib_before_backward
 
-print(f"Uncompiled: mean {statistics.mean(times) * 1000:.3f} ms, std {statistics.stdev(times) * 1000:.3f} ms")
-print(f"Compiled:   mean {statistics.mean(compiled_times) * 1000:.3f} ms, std {statistics.stdev(compiled_times) * 1000:.3f} ms")
+
+def benchmark(fn, seq_len, d):
+    """Returns a dict. On OOM, 'oom' names the stage that failed and memory is whatever was measured."""
+    progress = Progress()
+    try:
+        Q, K, V = (torch.randn(BATCH, seq_len, d, device="cuda", requires_grad=True) for _ in range(3))
+        grad_out = torch.ones(BATCH, seq_len, d, device="cuda")
+        for _ in range(WARMUP):  # the first compiled forward and backward calls compile, so keep them untimed
+            one_iteration(fn, Q, K, V, grad_out, progress)
+        results = [one_iteration(fn, Q, K, V, grad_out, progress) for _ in range(ITERS)]
+    except torch.cuda.OutOfMemoryError:
+        return {"oom": progress.stage, "memory": progress.mib_before_backward}
+    finally:
+        # Free everything before the next configuration, including tensors kept alive by a traceback.
+        Q = K = V = grad_out = None
+        gc.collect()
+        torch.cuda.empty_cache()
+    forward, backward, memory = zip(*results)
+    return {
+        "oom": None,
+        "forward_ms": statistics.median(forward) * 1000,
+        "backward_ms": statistics.median(backward) * 1000,
+        "memory": statistics.mean(memory),
+    }
+
+
+def cell(result, key, fmt):
+    if result["oom"] and key != "memory":
+        return "OOM"
+    if result["memory"] is None and key == "memory":
+        return "OOM"
+    return format(result[key], fmt)
+
+
+print(f"batch={BATCH} fp32, no mask; times are medians over {ITERS} iterations; memory = MiB added by forward before backward")
+header = f"{'seq':>6} {'d':>4} | {'fwd ms':>9} {'bwd ms':>9} {'mem MiB':>9} | {'c fwd ms':>9} {'c bwd ms':>9} {'c mem MiB':>9}"
+print(header)
+print("-" * len(header))
+rows = []
+for seq_len in SEQ_LENS:
+    for d in HEAD_DIMS:
+        eager = benchmark(scaled_dot_product_attention, seq_len, d)
+        # Start from a clean compile cache and a fresh wrapper for every shape. Otherwise dynamo hits its
+        # recompile limit after a few shapes and quietly falls back to running eager code.
+        torch._dynamo.reset()
+        compiled = benchmark(torch.compile(scaled_dot_product_attention), seq_len, d)
+        row = (
+            f"{seq_len:>6} {d:>4} | "
+            f"{cell(eager, 'forward_ms', '9.3f'):>9} {cell(eager, 'backward_ms', '9.3f'):>9} {cell(eager, 'memory', '9.1f'):>9} | "
+            f"{cell(compiled, 'forward_ms', '9.3f'):>9} {cell(compiled, 'backward_ms', '9.3f'):>9} {cell(compiled, 'memory', '9.1f'):>9}"
+        )
+        for label, r in (("eager", eager), ("compiled", compiled)):
+            if r["oom"]:
+                row += f"   [{label} OOM in {r['oom']}]"
+        print(row, flush=True)

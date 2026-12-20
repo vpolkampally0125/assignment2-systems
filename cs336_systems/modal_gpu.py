@@ -15,6 +15,7 @@ image = (
         force_build=True,  # re-clone on every run so pushed code is picked up; apt/base layers stay cached
     )
     .add_local_file(Path(__file__).parent / "benchmarking_script.py", "/root/repo/cs336_systems/benchmarking_script.py")
+    .add_local_file(Path(__file__).parent / "attention_benchmarking.py", "/root/repo/cs336_systems/attention_benchmarking.py")
 )
 
 
@@ -26,6 +27,13 @@ def run(args: list[str]):
 @app.function(image=image, gpu="H100", timeout=3600)
 def run_attention():
     subprocess.run(["uv", "run", "python", "cs336_systems/attention_benchmarking.py"], cwd="/root/repo", check=True)
+
+
+@app.function(image=image, gpu="H100", timeout=3600)
+def run_code(code: str):
+    # Run an arbitrary scratch script (sent as text) inside the repo environment
+    Path("/root/repo/_scratch.py").write_text(code)
+    subprocess.run(["uv", "run", "python", "_scratch.py"], cwd="/root/repo", check=True)
 
 
 @app.function(image=image, gpu="H100", timeout=3600)
@@ -91,10 +99,12 @@ def nsys_profile(args: list[str], name: str) -> bytes:
 
 
 @app.local_entrypoint()
-def main(size: str = "all", mode: str = "all", w: int = 5, n: int = 10, context_length: int = 512, precision: str = "fp32"):
+def main(size: str = "all", mode: str = "all", w: int = 5, n: int = 10, context_length: int = 512, precision: str = "fp32", compile: bool = False, compile_optimizer: bool = False):
     run.remote([
         "--size", size, "--mode", mode, "--w", str(w), "--n", str(n),
         "--context_length", str(context_length), "--precision", precision,
+        *(["--compile"] if compile else []),
+        *(["--compile_optimizer"] if compile_optimizer else []),
     ])
 
 
@@ -132,3 +142,8 @@ def memory(size: str = "small", mode: str = "forward", w: int = 3, n: int = 2, c
 @app.local_entrypoint()
 def attention():
     run_attention.remote()
+
+
+@app.local_entrypoint()
+def scratch(path: str):
+    run_code.remote(Path(path).read_text())
